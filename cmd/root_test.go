@@ -297,3 +297,19 @@ func TestValidateNewTag(t *testing.T) {
 		}
 	}
 }
+
+// TestVersionFlag verifies that --version prints the full command name and the
+// build version.
+func TestVersionFlag(t *testing.T) {
+	var out strings.Builder
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{"--version"})
+	cmd.SetOut(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "gh tag version " + buildVersion() + "\n"
+	if got := out.String(); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

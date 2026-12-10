@@ -34,7 +34,11 @@ func newRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "gh tag",
 		Short:         "🏷️  The missing tag command.",
+		Version:       buildVersion(),
 		SilenceErrors: true,
+		// Cobra takes the name from the first word of Use ("gh"), so set the
+		// full name for help and version output.
+		Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "gh tag"},
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return runTagCmd(major, minor, patch, confirm, overwrite, auto, tagPrefix, exact)
 		},

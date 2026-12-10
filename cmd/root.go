@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/karldreher/gh-tag/lib"
 	"github.com/spf13/cobra"
 )
+
+// bumpExact is the bump prompt choice for typing the tag instead of computing it.
+const bumpExact = "exact"
 
 // rootCmd is the package-level root command, built once at package initialisation.
 // Subcommands register themselves against it via init() in their own files.
@@ -26,13 +30,13 @@ func Execute() error {
 // to call from tests without shared flag state.
 func newRootCmd() *cobra.Command {
 	var major, minor, patch, confirm, overwrite, auto bool
-	var tagPrefix string
+	var tagPrefix, exact string
 	cmd := &cobra.Command{
 		Use:           "gh tag",
 		Short:         "🏷️  The missing tag command.",
 		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runTagCmd(major, minor, patch, confirm, overwrite, auto, tagPrefix)
+			return runTagCmd(major, minor, patch, confirm, overwrite, auto, tagPrefix, exact)
 		},
 	}
 	cmd.Flags().BoolVar(&major, "major", false, "bump major version")
@@ -41,8 +45,9 @@ func newRootCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&confirm, "confirm", false, "skip confirmation prompt")
 	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "overwrite the latest tag at HEAD")
 	cmd.Flags().BoolVar(&auto, "auto", false, "infer bump type from commits since the latest tag (conventional commits)")
+	cmd.Flags().StringVar(&exact, "exact", "", "create this exact tag instead of bumping (prefix + major.minor.patch)")
 	cmd.Flags().StringVar(&tagPrefix, "tag-prefix", "", "override tag prefix for this operation (ephemeral, not saved to config)")
-	cmd.MarkFlagsMutuallyExclusive("overwrite", "major", "minor", "patch", "auto")
+	cmd.MarkFlagsMutuallyExclusive("overwrite", "major", "minor", "patch", "auto", "exact")
 	return cmd
 }
 
@@ -115,7 +120,7 @@ func autoBumpType(baseTag string) (string, error) {
 }
 
 // readBumpType returns "major", "minor", or "patch" — either from flags or
-// by prompting the user interactively.
+// by prompting the user interactively. The prompt can also return bumpExact.
 func readBumpType(reader *bufio.Reader, majorFlag, minorFlag, patchFlag bool) (string, error) {
 	if majorFlag {
 		return "major", nil
@@ -127,12 +132,43 @@ func readBumpType(reader *bufio.Reader, majorFlag, minorFlag, patchFlag bool) (s
 		return "patch", nil
 	}
 
-	fmt.Print("📦 Bump type? [M]ajor / [m]inor / [p]atch: ")
+	fmt.Print("📦 Bump type? [M]ajor / [m]inor / [p]atch / [e]xact: ")
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return "", fmt.Errorf("reading input: %w", err)
 	}
-	return lib.ParseBumpType(strings.TrimSpace(line))
+	input := strings.TrimSpace(line)
+	switch input {
+	case "e", "E", bumpExact, "Exact":
+		return bumpExact, nil
+	}
+	bumpType, err := lib.ParseBumpType(input)
+	if err != nil {
+		return "", fmt.Errorf("invalid bump type: %q (use M=major, m=minor, p=patch, e=exact)", input)
+	}
+	return bumpType, nil
+}
+
+// readExactTag prompts for the full tag name to create.
+func readExactTag(reader *bufio.Reader) (string, error) {
+	fmt.Print("✏️  Exact tag: ")
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return "", fmt.Errorf("reading input: %w", err)
+	}
+	return strings.TrimSpace(line), nil
+}
+
+// validateNewTag checks that tag is prefix + major.minor.patch, so later runs
+// can discover it, and that it is not already on the remote.
+func validateNewTag(tag, prefix string, remoteTags []string) error {
+	if _, _, _, ok := lib.ParseVersion(tag, prefix); !ok {
+		return fmt.Errorf("invalid tag %q: expected %q followed by major.minor.patch, e.g. %s", tag, prefix, lib.FormatTag(prefix, 1, 2, 3))
+	}
+	if slices.Contains(remoteTags, tag) {
+		return fmt.Errorf("tag %s already exists on remote", tag)
+	}
+	return nil
 }
 
 // confirmAction prints prompt and reads a y/yes response unless skipConfirm is true.
@@ -218,9 +254,9 @@ func resolveOperatingPrefix(reader *bufio.Reader, tags []string, configuredPrefi
 }
 
 // runTagCmd implements the root `gh tag` command. It fetches remote tags,
-// determines the next version (or re-points the latest tag when overwriteFlag
+// determines the next version (computed, or given by exactFlag or the prompt; or re-points the latest tag when overwriteFlag
 // is set), confirms with the user, then creates and pushes the tag.
-func runTagCmd(majorFlag, minorFlag, patchFlag, skipConfirm, overwriteFlag, autoFlag bool, tagPrefixFlag string) error {
+func runTagCmd(majorFlag, minorFlag, patchFlag, skipConfirm, overwriteFlag, autoFlag bool, tagPrefixFlag, exactFlag string) error {
 	prefix, err := lib.EffectivePrefix()
 	if err != nil {
 		return err
@@ -309,38 +345,35 @@ func runTagCmd(majorFlag, minorFlag, patchFlag, skipConfirm, overwriteFlag, auto
 		return nil
 	}
 
-	var newTag string
-
-	if !found {
-		if tagPrefixFlag != "" {
-			fmt.Printf("🆕 No existing tags found for prefix %q. Starting a new series.\n\n", prefix)
-		} else {
-			fmt.Println("🆕 No existing tags found.")
-			fmt.Println()
-		}
-		bumpType, err := resolveBumpType(reader, majorFlag, minorFlag, patchFlag, autoFlag, "")
-		if err != nil {
-			return err
-		}
-		switch bumpType {
-		case "major":
-			newTag = lib.FormatTag(prefix, 1, 0, 0)
-		case "minor":
-			newTag = lib.FormatTag(prefix, 0, 1, 0)
-		default: // patch
-			newTag = lib.FormatTag(prefix, 0, 0, 1)
-		}
-	} else {
-		current := lib.FormatTag(prefix, curMajor, curMinor, curPatch)
+	current := ""
+	if found {
+		current = lib.FormatTag(prefix, curMajor, curMinor, curPatch)
 		fmt.Printf("✅ Latest tag: %s\n", current)
-		fmt.Println()
+	} else if tagPrefixFlag != "" {
+		fmt.Printf("🆕 No existing tags found for prefix %q. Starting a new series.\n", prefix)
+	} else {
+		fmt.Println("🆕 No existing tags found.")
+	}
+	fmt.Println()
 
+	newTag := exactFlag
+	if newTag == "" {
 		bumpType, err := resolveBumpType(reader, majorFlag, minorFlag, patchFlag, autoFlag, current)
 		if err != nil {
 			return err
 		}
-		newMajor, newMinor, newPatch := lib.BumpVersion(curMajor, curMinor, curPatch, bumpType)
-		newTag = lib.FormatTag(prefix, newMajor, newMinor, newPatch)
+		if bumpType == bumpExact {
+			if newTag, err = readExactTag(reader); err != nil {
+				return err
+			}
+		} else {
+			// With no existing tags the current version is 0.0.0.
+			newMajor, newMinor, newPatch := lib.BumpVersion(curMajor, curMinor, curPatch, bumpType)
+			newTag = lib.FormatTag(prefix, newMajor, newMinor, newPatch)
+		}
+	}
+	if err := validateNewTag(newTag, prefix, tags); err != nil {
+		return err
 	}
 
 	fmt.Printf("\n✨ New tag: %s\n", newTag)

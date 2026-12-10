@@ -30,6 +30,11 @@ func TestMutualExclusionFlags(t *testing.T) {
 		{"auto+minor", []string{"--auto", "--minor"}},
 		{"auto+patch", []string{"--auto", "--patch"}},
 		{"auto+overwrite", []string{"--auto", "--overwrite"}},
+		{"exact+major", []string{"--exact", "v1.0.0", "--major"}},
+		{"exact+minor", []string{"--exact", "v1.0.0", "--minor"}},
+		{"exact+patch", []string{"--exact", "v1.0.0", "--patch"}},
+		{"exact+auto", []string{"--exact", "v1.0.0", "--auto"}},
+		{"exact+overwrite", []string{"--exact", "v1.0.0", "--overwrite"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,5 +255,45 @@ func TestResolveOperatingPrefix(t *testing.T) {
 				t.Errorf("resolveOperatingPrefix() = %q, want %q", got, tc.wantPrefix)
 			}
 		})
+	}
+}
+
+func TestReadBumpType_Exact(t *testing.T) {
+	for _, input := range []string{"e\n", "E\n", "exact\n", "Exact\n"} {
+		got, err := readBumpType(makeReader(input), false, false, false)
+		if err != nil || got != bumpExact {
+			t.Errorf("readBumpType(%q) = %q, %v; want %q", input, got, err, bumpExact)
+		}
+	}
+}
+
+func TestReadExactTag(t *testing.T) {
+	got, err := readExactTag(makeReader("  v2.5.0 \n"))
+	if err != nil || got != "v2.5.0" {
+		t.Errorf("readExactTag = %q, %v; want v2.5.0", got, err)
+	}
+	if _, err := readExactTag(makeReader("")); err == nil {
+		t.Error("expected error on closed input")
+	}
+}
+
+func TestValidateNewTag(t *testing.T) {
+	remote := []string{"v1.0.0"}
+	cases := []struct {
+		tag     string
+		wantErr bool
+	}{
+		{"v2.5.0", false},
+		{"v0.9.0", false},
+		{"v1.0.0", true},
+		{"2.5.0", true},
+		{"v2.5", true},
+		{"v2.5.0-rc.1", true},
+		{"", true},
+	}
+	for _, c := range cases {
+		if err := validateNewTag(c.tag, "v", remote); (err != nil) != c.wantErr {
+			t.Errorf("validateNewTag(%q) error = %v; wantErr %v", c.tag, err, c.wantErr)
+		}
 	}
 }
